@@ -1,0 +1,85 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '20'
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+
+  test:
+    needs: lint
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: kt3
+          POSTGRES_PASSWORD: kt3_test
+          POSTGRES_DB: kt3_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U kt3 -d kt3_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '20'
+          cache: npm
+      - run: npm ci
+      - run: npm test
+        env:
+          PGHOST: localhost
+          PGPORT: '5432'
+          PGUSER: kt3
+          PGPASSWORD: kt3_test
+          PGDATABASE: kt3_test
+
+  build-and-push:
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:latest
+            ${{ env.IMAGE }}:${{ github.sha }}
+          labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+      - name: Verify published image
+        run: |
+          docker run -d --name kt3 -p 127.0.0.1:3000:3000 "$IMAGE:$GITHUB_SHA"
+          trap 'docker rm -f kt3' EXIT
+          curl -fsS --retry 5 --retry-connrefused http://127.0.0.1:3000/ | grep -Fx 'KT3 App'
+          curl -fsS http://127.0.0.1:3000/health | jq -e '. == {"status":"ok"}'
